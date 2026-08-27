@@ -71,6 +71,24 @@ RSpec.describe "declared slots" do
     expect { controller.component_for(:query) }.not_to output.to_stderr
   end
 
+  it "resolves form-builder methods without deprecation (UPGRADING: forms stay methods)" do
+    controller_class = Class.new(Charming::Controller) do
+      def self.name
+        "FormBuilderController"
+      end
+
+      private
+
+      def entry_form
+        form(:entry) { |f| f.input :title }
+      end
+    end
+    controller = controller_class.new(application: application)
+
+    expect { @resolved = controller.component_for(:entry_form) }.not_to output.to_stderr
+    expect(@resolved).to be_a(Charming::Components::Form)
+  end
+
   it "returns nil for a slot nothing declares, without warning" do
     controller_class = Class.new(Charming::Controller)
     controller = controller_class.new(application: application)

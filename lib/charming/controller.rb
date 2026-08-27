@@ -217,16 +217,22 @@ module Charming
 
     # Resolves an undeclared slot via the legacy same-named-method convention, warning
     # once per controller class and slot. Returns nil (without warning) when no such
-    # method exists — pane names like :sidebar are slots without components.
+    # method exists — pane names like :sidebar are slots without components. Form
+    # builders are exempt (see UPGRADING.md): they stay methods so the Form is rebuilt
+    # per dispatch and `reset_form` takes effect — declaring them as slots would
+    # memoize a Form bound to an orphaned state hash.
     def legacy_slot_component(name)
       return nil unless respond_to?(name, true)
+
+      component = send(name)
+      return component if component.is_a?(Components::Form)
 
       Charming.deprecate(
         "#{self.class.name || "An anonymous controller"} resolves slot :#{name} via a private method. " \
           "Declare it instead: `slot :#{name} { ... }`. The convention is removed at 1.0.",
         category: :"undeclared_slot_#{self.class.name}_#{name}"
       )
-      send(name)
+      component
     end
 
     # The single funnel through which every response is assigned. Raises
