@@ -23,11 +23,15 @@ module Charming
         @host_os.match?(/linux/i)
       end
 
-      # True when *command* resolves to an executable file on `PATH`.
+      # True when *command* resolves to an executable file on `PATH`. On
+      # Windows commands carry an extension (`ffplay.exe`), so the bare name
+      # alone would never match.
       def which?(command)
         path_dirs.any? do |dir|
-          candidate = File.join(dir, command)
-          File.file?(candidate) && File.executable?(candidate)
+          executable_extensions.any? do |ext|
+            candidate = File.join(dir, command + ext)
+            File.file?(candidate) && File.executable?(candidate)
+          end
         end
       end
 
@@ -38,8 +42,10 @@ module Charming
       end
 
       # Sends `SIGTERM` to *pid*, ignoring a process that has already exited.
+      # Windows has no SIGTERM for other processes (`Process.kill("TERM", pid)`
+      # raises EINVAL) — KILL maps onto TerminateProcess there.
       def terminate(pid)
-        Process.kill("TERM", pid)
+        Process.kill(windows? ? "KILL" : "TERM", pid)
       rescue Errno::ESRCH
         nil
       end
@@ -59,6 +65,17 @@ module Charming
       end
 
       private
+
+      # The candidate suffixes for an executable: just the bare name on POSIX,
+      # plus the common PATHEXT extensions on Windows.
+      def executable_extensions
+        windows? ? ["", ".exe", ".bat", ".cmd"] : [""]
+      end
+
+      # True on Windows (native mingw/mswin Ruby).
+      def windows?
+        @host_os.match?(/mingw|mswin|windows/i)
+      end
 
       # Returns the directories on `PATH`.
       def path_dirs
