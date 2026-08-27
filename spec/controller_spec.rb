@@ -1173,6 +1173,50 @@ RSpec.describe Charming::Controller do
       expect(received.button_name).to eq(:left)
     end
 
+    it "preserves release and motion flags on pane-local mouse events" do
+      mouse_component = Class.new do
+        attr_reader :received
+
+        def initialize
+          @received = []
+        end
+
+        def handle_mouse(event)
+          received << event
+          :handled
+        end
+      end
+      view_class = Class.new(Charming::View) do
+        def render
+          screen_layout do
+            pane(:widget, width: 10, height: 5, border: true, padding: 1) { "widget" }
+          end
+        end
+      end
+      stub_const("MouseReleaseView", view_class)
+      controller_class = Class.new(described_class) do
+        focus_ring :widget
+
+        def show
+          render_view MouseReleaseView
+        end
+
+        define_method(:widget) { session[:widget] ||= mouse_component.new }
+      end
+      stub_const("MouseReleaseController", controller_class)
+
+      instance = controller_class.new(
+        application: application,
+        screen: Charming::Screen.new(width: 10, height: 5)
+      )
+      instance.dispatch(:show)
+      instance.dispatch_mouse(Charming::Events::MouseEvent.new(button: 0, x: 3, y: 2, release: true))
+
+      received = application.session[:widget].received.first
+      expect(received.release?).to be true
+      expect(received.click?).to be false
+    end
+
     it "does not dispatch content-scoped key bindings while the sidebar is focused" do
       controller_class = focus_controller(
         component_class,

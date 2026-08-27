@@ -146,6 +146,8 @@ module Charming
         component.handle_mouse(local_event)
       end
 
+      # Keeps motion/release flags: dropping them would turn a button release
+      # back into a click? press inside the component, double-firing buttons.
       def local_mouse_event(rect)
         return nil unless rect.cover?(event.x, event.y)
 
@@ -155,7 +157,9 @@ module Charming
           y: event.y - rect.y,
           ctrl: event.ctrl,
           alt: event.alt,
-          shift: event.shift
+          shift: event.shift,
+          motion: event.motion,
+          release: event.release
         )
       end
     end

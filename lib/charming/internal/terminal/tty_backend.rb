@@ -35,6 +35,15 @@ module Charming
         FOCUS_IN = "\e[I"
         FOCUS_OUT = "\e[O"
 
+        # Windows console-mode flags (SetConsoleMode). VIRTUAL_TERMINAL_INPUT makes
+        # ConPTY deliver mouse input as SGR escape sequences readable via _getch;
+        # QUICK_EDIT is disabled so clicks reach the app instead of selecting text.
+        ENABLE_MOUSE_INPUT = 0x0010
+        ENABLE_QUICK_EDIT_MODE = 0x0040
+        ENABLE_EXTENDED_FLAGS = 0x0080
+        ENABLE_VIRTUAL_TERMINAL_INPUT = 0x0200
+        STD_INPUT_HANDLE = -10
+
         # *input* and *output* default to `$stdin`/`$stdout` for normal terminal use;
         # tests can inject IO objects. *reader* is a TTY::Reader instance (created from
         # *input*/*output* when nil). *cursor* is the Terminal::Cursor module used for
@@ -48,6 +57,7 @@ module Charming
           @resized = false
           @previous_winch_handler = nil
           @mouse_enabled = false
+          extend_windows_reader
         end
 
         # Reads the next event. If a SIGWINCH was received, returns a ResizeEvent with the
@@ -62,6 +72,7 @@ module Charming
           return Events::FocusEvent.new(focused: true) if raw == FOCUS_IN
           return Events::FocusEvent.new(focused: false) if raw == FOCUS_OUT
           return paste_event(raw) if raw.start_with?(PASTE_START)
+          return drain_legacy_mouse if @mouse_enabled && raw == "\e[M"
           return MouseParser.parse(raw) if MouseParser.sequence?(raw)
 
           @key_normalizer.normalize(raw)
@@ -159,15 +170,21 @@ module Charming
 
           @input.raw do
             @input.noecho do
+              apply_windows_vt_input # IO#raw may rewrite the console mode set earlier
               yield
             end
           end
         end
 
         # Installs a SIGWINCH handler that sets the internal `@resized` flag, returning
-        # the previous handler so it can be restored on teardown.
+        # the previous handler so it can be restored on teardown. Platforms without the
+        # signal (Windows) fall back to polling the terminal size on every event read.
         def install_resize_handler
           @previous_winch_handler = Signal.trap("WINCH") { @resized = true }
+        rescue ArgumentError
+          @previous_winch_handler = nil
+          @poll_size = true
+          @last_size = size
         end
 
         # Installs a SIGINFO handler that marks the terminal as having received focus.
@@ -176,18 +193,24 @@ module Charming
           # Terminal focus change: some terminals send a special sequence
           # when focus changes. We use this to throttle rendering.
           @previous_focus_handler = Signal.trap("INFO") { @focused = true }
+        rescue ArgumentError
+          @previous_focus_handler = nil
         end
 
         # Restores the previous SIGINFO handler.
         def restore_focus_handler
           Signal.trap("INFO", @previous_focus_handler) if @previous_focus_handler
           @previous_focus_handler = nil
+        rescue ArgumentError
+          nil
         end
 
         # Restores the previous SIGWINCH handler captured by `install_resize_handler`.
         def restore_resize_handler
           Signal.trap("WINCH", @previous_winch_handler) if @previous_winch_handler
           @previous_winch_handler = nil
+        rescue ArgumentError
+          nil
         end
 
         # Emits the ANSI sequences that enable terminal mouse reporting (press, motion, SGR).
@@ -195,6 +218,7 @@ module Charming
         def enable_mouse_tracking(motion: :drag)
           return if @mouse_enabled
 
+          enable_windows_vt_input
           write_control("\e[?1000h")
           write_control("\e[?1002h")
           write_control("\e[?1003h") if motion == :all
@@ -211,6 +235,7 @@ module Charming
           write_control("\e[?1002l")
           write_control("\e[?1003l") if @mouse_motion == :all
           write_control("\e[?1006l")
+          restore_windows_vt_input
           @mouse_enabled = false
         end
 
@@ -294,16 +319,106 @@ module Charming
           reply
         end
 
-        # Reads one available chunk into *reply*; nil at EOF or read error.
+        # Reads one available chunk into *reply*; nil at EOF or read error. Nonblocking
+        # so a terminal that reports readable without delivering bytes (Windows consoles)
+        # can't hang the boot sequence — the deadline in read_reply still applies.
         def append_reply_chunk(reply)
-          reply << @input.readpartial(64)
+          chunk = @input.read_nonblock(64, exception: false)
+          return reply if chunk == :wait_readable
+          return nil if chunk.nil?
+
+          reply << chunk
         rescue IOError, SystemCallError
           nil
         end
 
-        # True when the SIGWINCH flag has been set since the last read_event.
+        # On Windows, teaches tty-reader's WinConsole to assemble CSI escape sequences
+        # and recognize ANSI key names: with VIRTUAL_TERMINAL_INPUT active the console
+        # delivers mouse (and arrow keys) as VT sequences, which the stock WinConsole
+        # neither assembles ("\e[" is missing from escape_codes) nor names.
+        def extend_windows_reader
+          console = @reader.console
+          return unless defined?(TTY::Reader::WinConsole) && console.is_a?(TTY::Reader::WinConsole)
+
+          console.keys.merge!(TTY::Reader::Keys.keys)
+          csi = "\e[".bytes
+          console.escape_codes << csi unless console.escape_codes.include?(csi)
+        end
+
+        # Adds VIRTUAL_TERMINAL_INPUT (and mouse/extended flags, minus quick-edit) to
+        # the Windows console input mode so ConPTY reports mouse events as SGR escape
+        # sequences. No-op off Windows, without a real console, or when fiddle is absent.
+        def enable_windows_vt_input
+          return unless Gem.win_platform? && @input.respond_to?(:tty?) && @input.tty?
+
+          begin
+            require "fiddle"
+          rescue LoadError
+            return
+          end
+          kernel32 = Fiddle.dlopen("kernel32")
+          get_std_handle = Fiddle::Function.new(kernel32["GetStdHandle"], [Fiddle::TYPE_LONG], Fiddle::TYPE_VOIDP)
+          @win_get_mode = Fiddle::Function.new(kernel32["GetConsoleMode"], [Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP], Fiddle::TYPE_INT)
+          @win_set_mode = Fiddle::Function.new(kernel32["SetConsoleMode"], [Fiddle::TYPE_VOIDP, Fiddle::TYPE_ULONG], Fiddle::TYPE_INT)
+          @win_console_handle = get_std_handle.call(STD_INPUT_HANDLE)
+          buffer = Fiddle::Pointer.malloc(4)
+          return if @win_get_mode.call(@win_console_handle, buffer).zero?
+
+          @win_previous_mode = buffer[0, 4].unpack1("L")
+          @win_vt_enabled = true
+          apply_windows_vt_input
+        rescue Fiddle::DLError
+          @win_vt_enabled = false
+        end
+
+        # Ensures the VT-input bits are present in the CURRENT console mode — never a
+        # stale snapshot, or a re-apply inside the raw block would resurrect echo and
+        # line input. IO#raw/cooked transitions can drop the bits, hence the re-apply.
+        def apply_windows_vt_input
+          return unless @win_vt_enabled
+
+          buffer = Fiddle::Pointer.malloc(4)
+          return if @win_get_mode.call(@win_console_handle, buffer).zero?
+
+          current = buffer[0, 4].unpack1("L")
+          target = (current | ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS) & ~ENABLE_QUICK_EDIT_MODE
+          @win_set_mode.call(@win_console_handle, target) unless target == current
+        end
+
+        # Restores the console input mode captured by enable_windows_vt_input.
+        def restore_windows_vt_input
+          return unless @win_vt_enabled
+
+          @win_set_mode.call(@win_console_handle, @win_previous_mode)
+          @win_vt_enabled = false
+          @win_previous_mode = nil
+        end
+
+        # ConPTY reports each mouse event twice: SGR and legacy X10. The reader's
+        # escape assembly truncates the legacy form at "\e[M", stranding its 3 payload
+        # bytes as ghost keypresses — drain and drop them; the SGR twin carries the event.
+        def drain_legacy_mouse
+          3.times { @reader.read_keypress(echo: false, raw: true, nonblock: 0.01) }
+          nil
+        end
+
+        # True when the SIGWINCH flag has been set since the last read_event. Without
+        # SIGWINCH (Windows) the size is polled instead.
+        # ponytail: polls once per event read (~10/s); a Windows console-event reader
+        # would be exact if the extra winsize call ever shows up in a profile.
         def resized?
-          @resized
+          @resized ||= size_changed?
+        end
+
+        # True when polling is active and the terminal has changed size since the last check.
+        def size_changed?
+          return false unless @poll_size
+
+          current = size
+          return false if current == @last_size
+
+          @last_size = current
+          true
         end
 
         # Consumes the resize flag, measures the current terminal, and returns a ResizeEvent.

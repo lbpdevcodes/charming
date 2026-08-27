@@ -37,6 +37,7 @@ module Charming
       install_exit_hook
       @controller.capture_loop_thread!
       with_raw_input do
+        detect_background
         render(initial_response)
         @event_loop.run { |event, more_ready| process(event, flush: !more_ready) }
       ensure
@@ -367,10 +368,8 @@ module Charming
     end
 
     # Enters an alternative screen buffer, hides the cursor, and installs
-    # a terminal resize signal handler if supported by the backend. Also asks
-    # the terminal for its background color so adaptive colors resolve correctly.
+    # a terminal resize signal handler if supported by the backend.
     def setup_terminal
-      detect_background
       @backend.enter_alt_screen
       @backend.hide_cursor
       @backend.enable_mouse_tracking(motion: mouse_motion) if @backend.respond_to?(:enable_mouse_tracking)
@@ -386,7 +385,9 @@ module Charming
 
     # Feeds the terminal's OSC 11 background reply (when the backend can obtain
     # one) into UI::Background so adaptive colors resolve against reality rather
-    # than the dark-background default.
+    # than the dark-background default. Runs inside `with_raw_input`: in cooked
+    # mode the terminal echoes its reply onto the screen and the read blocks
+    # waiting for a newline that never comes.
     def detect_background
       return unless @backend.respond_to?(:query_background_color)
 
