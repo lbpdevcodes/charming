@@ -283,6 +283,40 @@ RSpec.describe Charming::Internal::Terminal::TTYBackend do
     end
   end
 
+  describe "signal handlers on platforms without the signal" do
+    it "skips WINCH/INFO instead of crashing the runtime" do
+      backend = described_class.new(input: StringIO.new, output: StringIO.new)
+      allow(Signal).to receive(:trap).and_raise(ArgumentError, "unsupported signal")
+
+      expect { backend.install_resize_handler }.not_to raise_error
+      expect { backend.install_focus_handler }.not_to raise_error
+      expect { backend.restore_resize_handler }.not_to raise_error
+      expect { backend.restore_focus_handler }.not_to raise_error
+    end
+
+    it "drains truncated legacy mouse payloads instead of emitting ghost keys" do
+      reader = TTYBackendSpecReader.new(keys: {}, keypresses: ["\e[M", "@", "C", "-", "x"])
+      backend = described_class.new(input: StringIO.new, output: StringIO.new, reader: reader)
+      backend.enable_mouse_tracking
+
+      expect(backend.read_event(timeout: 0.1)).to be_nil
+      expect(backend.read_event(timeout: 0.1)).to eq(Charming::Events::KeyEvent.new(key: :x, char: "x"))
+    end
+
+    it "falls back to polling the terminal size for resizes" do
+      sizes = [[80, 24], [80, 24], [100, 30]]
+      reader = TTYBackendSpecReader.new(keys: {})
+      backend = described_class.new(input: StringIO.new, output: StringIO.new, reader: reader)
+      allow(Signal).to receive(:trap).and_raise(ArgumentError, "unsupported signal")
+      allow(backend).to receive(:size) { sizes.shift || [100, 30] }
+
+      backend.install_resize_handler
+
+      expect(backend.read_event).to be_nil
+      expect(backend.read_event).to have_attributes(width: 100, height: 30)
+    end
+  end
+
   describe "#query_background_color" do
     let(:replying_input) do
       Class.new(StringIO) do
